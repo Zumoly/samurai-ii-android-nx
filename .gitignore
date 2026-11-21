@@ -1,0 +1,13 @@
+build/
+build_loader/
+dist/
+gamedata/
+third_party/libnx32/prefix/
+__pycache__/
+*.apk
+*.obb
+*.nro
+*.nsp
+*.keys
+shaders.pak
+shader_miss/
