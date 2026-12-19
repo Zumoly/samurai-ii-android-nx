@@ -31,6 +31,8 @@ static struct event g_ring[RING];
 static unsigned g_head, g_tail;
 int port_display_width = PORT_HANDHELD_WIDTH;
 int port_display_height = PORT_HANDHELD_HEIGHT;
+int port_output_width = PORT_HANDHELD_WIDTH;
+int port_output_height = PORT_HANDHELD_HEIGHT;
 static int g_screen_width = PORT_HANDHELD_WIDTH, g_screen_height = PORT_HANDHELD_HEIGHT;
 
 void input_set_screen_size(int width, int height)

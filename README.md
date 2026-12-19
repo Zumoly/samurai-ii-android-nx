@@ -41,7 +41,13 @@ The wrapper depends on this specific library build. Setup verifies the fingerpri
 
 Use the D-pad or left stick to navigate Cheats, A to select, and B or R3 to close. The main menu shows the port controls.
 
-Docked launch selects a 1920×1080 render target. Handheld launch selects 1280×720. Restart after switching modes. Setup creates a sharpened 512×512 version of the 256×256 barrel and prop atlas. Pass `--original-textures` if you prefer the original atlas.
+The pointer also appears by itself while the pause menu or the shop is open. There, A clicks as well as ZR.
+
+Docked output is 1920×1080 and handheld output is 1280×720. The game renders above the output size, at 2560×1440 docked and 1920×1080 handheld, and is filtered down when presented. This supersampling smooths edges, because the GLES layer offers the game no multisampled surface. Mipmapped textures use 16× anisotropic filtering. To render at the output size instead, create an empty file named `native_resolution` in `switch/samurai_ii_android`. Restart after switching modes. Setup creates a sharpened 512×512 version of the 256×256 barrel and prop atlas. Pass `--original-textures` if you prefer the original atlas.
+
+## Saves
+
+Unity keeps the save in PlayerPrefs, which the port stores in `switch/samurai_ii_android/data/app/shared_prefs.txt`. Resume continues the campaign from that file after a restart. Versions before 0.2.0 did not keep saves, so start a new campaign once after updating.
 
 ## Troubleshooting
 

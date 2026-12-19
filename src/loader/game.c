@@ -252,6 +252,83 @@ void *game_intercept_registration(const char *name, void *address)
 }
 
 #ifdef PORT_QEMU
+// Writes every Assembly-CSharp class with its fields and method RVAs, for disassembly.
+static void dump_class(FILE *out, void *c, const so_module *il, int depth)
+{
+    const so_module *m = il;
+    const char *(*cname)(void *) = so_symbol(m, "il2cpp_class_get_name");
+    const char *(*cns)(void *) = so_symbol(m, "il2cpp_class_get_namespace");
+    void *(*methods)(void *, void **) = so_symbol(m, "il2cpp_class_get_methods");
+    void *(*fields)(void *, void **) = so_symbol(m, "il2cpp_class_get_fields");
+    void *(*nested)(void *, void **) = so_symbol(m, "il2cpp_class_get_nested_types");
+    const char *(*mname)(void *) = so_symbol(m, "il2cpp_method_get_name");
+    int (*mparams)(void *) = so_symbol(m, "il2cpp_method_get_param_count");
+    const char *(*fname)(void *) = so_symbol(m, "il2cpp_field_get_name");
+    size_t (*foffset)(void *) = so_symbol(m, "il2cpp_field_get_offset");
+    void *(*parent)(void *) = so_symbol(m, "il2cpp_class_get_parent");
+    void *p = parent(c);
+    fprintf(out, "%*sclass %s.%s : %s\n", depth * 2, "", cns(c), cname(c), p ? cname(p) : "-");
+    void *it = NULL, *x;
+    while ((x = fields(c, &it))) fprintf(out, "%*s  field %s @0x%x\n", depth * 2, "", fname(x), (unsigned)foffset(x));
+    it = NULL;
+    while ((x = methods(c, &it))) {
+        uintptr_t ptr = *(uintptr_t *)x;
+        fprintf(out, "%*s  method %s/%d rva=0x%x\n", depth * 2, "", mname(x), mparams(x),
+                ptr ? (unsigned)(ptr - il->load) : 0);
+    }
+    it = NULL;
+    while ((x = nested(c, &it))) dump_class(out, x, il, depth + 1);
+}
+
+static void dump_il2cpp(FILE *log)
+{
+    FILE *probe = fopen("host:/sd/dump_il2cpp", "r");
+    if (!probe) return;
+    fclose(probe);
+    const so_module *il = modules[1];
+    void *(*domain)(void) = so_symbol(il, "il2cpp_domain_get");
+    void *(*open)(void *, const char *) = so_symbol(il, "il2cpp_domain_assembly_open");
+    void *(*image)(void *) = so_symbol(il, "il2cpp_assembly_get_image");
+    size_t (*count)(void *) = so_symbol(il, "il2cpp_image_get_class_count");
+    void *(*get)(void *, size_t) = so_symbol(il, "il2cpp_image_get_class");
+    FILE *out = fopen("host:/sd/il2cpp_dump.txt", "w");
+    void *a = open(domain(), "Assembly-CSharp");
+    if (!out || !a || !count || !get) return;
+    void *img = image(a);
+    size_t n = count(img);
+    for (size_t i = 0; i < n; ++i) dump_class(out, get(img, i), il, 0);
+    fclose(out);
+    fprintf(log, "il2cpp dump: %u classes\n", (unsigned)n);
+}
+
+// With host:/sd/test_resume present: save the running campaign, then resume it the way the
+// main menu's Resume button does.
+static void test_resume(FILE *log)
+{
+    FILE *probe = fopen("host:/sd/test_resume", "r");
+    if (!probe) return;
+    fclose(probe);
+    const so_module *il = modules[1];
+    void *(*domain)(void) = so_symbol(il, "il2cpp_domain_get");
+    void *(*open)(void *, const char *) = so_symbol(il, "il2cpp_domain_assembly_open");
+    void *(*image)(void *) = so_symbol(il, "il2cpp_assembly_get_image");
+    void *(*find)(void *, const char *, const char *) = so_symbol(il, "il2cpp_class_from_name");
+    void *(*method)(void *, const char *, int) = so_symbol(il, "il2cpp_class_get_method_from_name");
+    void *(*invoke)(void *, void *, void **, void **) = so_symbol(il, "il2cpp_runtime_invoke");
+    void *a = open(domain(), "Assembly-CSharp");
+    void *c = a ? find(image(a), "", "Game") : NULL;
+    void *getter = c ? method(c, "get_Instance", 0) : NULL;
+    void *exception = NULL;
+    void *game = getter ? invoke(getter, NULL, NULL, &exception) : NULL;
+    const char *steps[] = {"Save_Save", "ResumeSinglePlayer"};
+    for (unsigned i = 0; game && i < 2; ++i) {
+        void *m = method(c, steps[i], 0);
+        exception = NULL;
+        if (m) invoke(m, game, NULL, &exception);
+        fprintf(log, "Test resume %s: found=%d exception=%d\n", steps[i], m != NULL, exception != NULL);
+    }
+}
+
 static void test_start_new_game(FILE *log)
 {
     const so_module *il = modules[1];
@@ -384,6 +461,11 @@ int game_run(FILE *log, int frames)
             held &= ~(HidNpadButton_X | HidNpadButton_Y);
         }
         if (down & HidNpadButton_StickL) cursor_visible = !cursor_visible;
+        // The pause menu and the shop are touch screens: show the pointer while either is
+        // open, and let A click as well as ZR.  It hides again when the game resumes.
+        int menu_open = frame > 120 && samurai_menu_open();
+        int pointer = cursor_visible || menu_open;
+        uint64_t click = menu_open ? (HidNpadButton_ZR | HidNpadButton_A) : HidNpadButton_ZR;
         if (down & HidNpadButton_Minus) gb_set_narrow_aspect(narrow = !narrow);
         // Active Wireless Controller profile: joystick buttons 0, 1, 2, 3, and 10.
         uint32_t buttons = 0;
@@ -394,9 +476,9 @@ int game_run(FILE *log, int frames)
         if (held & HidNpadButton_Plus) buttons |= 1u << 10;
         pad_changed = buttons ^ pad_buttons;
         pad_buttons = buttons;
-        pad_x = cursor_visible || (stick.x > -4500 && stick.x < 4500) ? 0 : stick.x / 32768.0f;
-        pad_y = cursor_visible || (stick.y > -4500 && stick.y < 4500) ? 0 : stick.y / 32768.0f;
-        if (cursor_visible && !physical_touch &&
+        pad_x = pointer || (stick.x > -4500 && stick.x < 4500) ? 0 : stick.x / 32768.0f;
+        pad_y = pointer || (stick.y > -4500 && stick.y < 4500) ? 0 : stick.y / 32768.0f;
+        if (pointer && !physical_touch &&
             (stick.x < -4500 || stick.x > 4500 || stick.y < -4500 || stick.y > 4500)) {
             cursor_x += stick.x / 2300.0f;
             cursor_y -= stick.y / 2300.0f;
@@ -405,8 +487,8 @@ int game_run(FILE *log, int frames)
             if (cursor_y < 0) cursor_y = 0;
             if (cursor_y > 719) cursor_y = 719;
         }
-        gb_set_cursor(cursor_visible && !cheat_menu, narrow ? 160 + (int)(cursor_x * 0.75f) : (int)cursor_x, (int)cursor_y);
-        int source = physical_touch ? 1 : cursor_visible && (held & HidNpadButton_ZR) ? 2 : 0;
+        gb_set_cursor(pointer && !cheat_menu, narrow ? 160 + (int)(cursor_x * 0.75f) : (int)cursor_x, (int)cursor_y);
+        int source = physical_touch ? 1 : pointer && (held & click) ? 2 : 0;
         if (active_source && active_source != source)
             jni_touch_event(player, 1, touch_x, touch_y);
         if (source) {
@@ -424,6 +506,8 @@ int game_run(FILE *log, int frames)
         }
         active_source = source;
 #else
+        if (frame == 60) dump_il2cpp(log);
+        if (frame == 1100) test_resume(log);
         if (frame == 240) test_start_new_game(log);
         if (frame == 180) fprintf(log, "Cheat test karma at menu: %d\n", samurai_cheat(SAMURAI_KARMA));
         if (frame == 1040) {
@@ -434,6 +518,21 @@ int game_run(FILE *log, int frames)
         }
         samurai_cheat_tick();
         uint32_t buttons = frame >= 420 && frame < 1080 && (frame % 35 == 0) ? 1u : 0;
+        // With host:/sd/test_menu present, Plus opens the pause menu at 950 and again at 1030,
+        // and each change of the pointer's menu state is logged.
+        static int menu_test = -1, last_menu = -1;
+        if (menu_test < 0) {
+            FILE *probe = fopen("host:/sd/test_menu", "r");
+            menu_test = probe != NULL;
+            if (probe) fclose(probe);
+        }
+        if (menu_test) {
+            if ((frame >= 950 && frame < 953) || (frame >= 1030 && frame < 1033)) buttons = 1u << 10;
+            int menu_now = frame > 120 ? samurai_menu_open() : 0;
+            if (frame >= 900 && frame < 1099 && menu_now != last_menu)
+                fprintf(log, "Test menu open at frame %d: %d\n", frame, menu_now);
+            last_menu = menu_now;
+        }
         pad_changed = buttons ^ pad_buttons;
         pad_buttons = buttons;
 #endif

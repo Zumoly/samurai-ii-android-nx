@@ -54,15 +54,21 @@ int main(int argc, char **argv)
         sync_log(log);
     }
 
-    if (appletGetOperationMode() == AppletOperationMode_Console &&
-        R_SUCCEEDED(nwindowSetDimensions(nwindowGetDefault(), PORT_DOCKED_WIDTH, PORT_DOCKED_HEIGHT))) {
-        port_display_width = PORT_DOCKED_WIDTH;
-        port_display_height = PORT_DOCKED_HEIGHT;
-    }
+    int docked = appletGetOperationMode() == AppletOperationMode_Console &&
+        R_SUCCEEDED(nwindowSetDimensions(nwindowGetDefault(), PORT_DOCKED_WIDTH, PORT_DOCKED_HEIGHT));
+    port_output_width = docked ? PORT_DOCKED_WIDTH : PORT_HANDHELD_WIDTH;
+    port_output_height = docked ? PORT_DOCKED_HEIGHT : PORT_HANDHELD_HEIGHT;
+    // Supersampled by default; an empty file named native_resolution turns it off.
+    int supersample = access(ROOT "/native_resolution", F_OK) != 0;
+    port_display_width = !supersample ? port_output_width :
+        docked ? PORT_SUPERSAMPLED_DOCKED_WIDTH : PORT_SUPERSAMPLED_HANDHELD_WIDTH;
+    port_display_height = !supersample ? port_output_height :
+        docked ? PORT_SUPERSAMPLED_DOCKED_HEIGHT : PORT_SUPERSAMPLED_HANDHELD_HEIGHT;
     input_set_screen_size(port_display_width, port_display_height);
     int gfx = renderer_init();
     if (log) {
-        fprintf(log, "Display target: %dx%d\n", port_display_width, port_display_height);
+        fprintf(log, "Display target: %dx%d, output %dx%d\n", port_display_width, port_display_height,
+                port_output_width, port_output_height);
         fprintf(log, "renderer_init: %d\n", gfx);
         sync_log(log);
     }

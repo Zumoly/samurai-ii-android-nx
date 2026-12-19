@@ -405,27 +405,28 @@ static uint8_t *ring_alloc(uint32_t size, uint32_t alignment, DkGpuAddr *gpu)
 
 // ---- initialization -----------------------------------------------------------
 
-static void make_target_image(DkImage *image, DkImageFormat format, uint32_t flags, DkMemBlock mem, uint32_t offset)
+static void make_target_image(DkImage *image, DkImageFormat format, uint32_t flags, DkMemBlock mem, uint32_t offset,
+                              int width, int height)
 {
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, g.device);
     maker.flags = flags;
     maker.format = format;
-    maker.dimensions[0] = port_display_width;
-    maker.dimensions[1] = port_display_height;
+    maker.dimensions[0] = width;
+    maker.dimensions[1] = height;
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &maker);
     dkImageInitialize(image, &layout, mem, offset);
 }
 
-static uint32_t image_size(DkImageFormat format, uint32_t flags)
+static uint32_t image_size(DkImageFormat format, uint32_t flags, int width, int height)
 {
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, g.device);
     maker.flags = flags;
     maker.format = format;
-    maker.dimensions[0] = port_display_width;
-    maker.dimensions[1] = port_display_height;
+    maker.dimensions[0] = width;
+    maker.dimensions[1] = height;
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &maker);
     return align_up((uint32_t)dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout));
@@ -473,11 +474,12 @@ int renderer_init(void)
     g.sampler_descriptors_gpu = g.image_descriptors_gpu + descriptors;
 
     const uint32_t swap_flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
-    uint32_t swap_size = image_size(DkImageFormat_RGBA8_Unorm, swap_flags);
+    uint32_t swap_size = image_size(DkImageFormat_RGBA8_Unorm, swap_flags, port_output_width, port_output_height);
     g.swap_mem = make_block(swap_size * NUM_IMAGES, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
     const DkImage *ptrs[NUM_IMAGES];
     for (unsigned i = 0; i < NUM_IMAGES; i++) {
-        make_target_image(&g.swap_images[i], DkImageFormat_RGBA8_Unorm, swap_flags, g.swap_mem, i * swap_size);
+        make_target_image(&g.swap_images[i], DkImageFormat_RGBA8_Unorm, swap_flags, g.swap_mem, i * swap_size,
+                          port_output_width, port_output_height);
         ptrs[i] = &g.swap_images[i];
     }
     DkSwapchainMaker sc_maker;
@@ -486,11 +488,13 @@ int renderer_init(void)
 
     const uint32_t color_flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
     const uint32_t depth_flags = DkImageFlags_UsageRender | DkImageFlags_HwCompression;
-    uint32_t color_size = image_size(DkImageFormat_RGBA8_Unorm, color_flags);
-    uint32_t depth_size = image_size(DkImageFormat_Z24S8, depth_flags);
+    uint32_t color_size = image_size(DkImageFormat_RGBA8_Unorm, color_flags, port_display_width, port_display_height);
+    uint32_t depth_size = image_size(DkImageFormat_Z24S8, depth_flags, port_display_width, port_display_height);
     g.back_mem = make_block(align_up(color_size, 0x10000) + depth_size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
-    make_target_image(&g.back_color, DkImageFormat_RGBA8_Unorm, color_flags, g.back_mem, 0);
-    make_target_image(&g.back_depth, DkImageFormat_Z24S8, depth_flags, g.back_mem, align_up(color_size, 0x10000));
+    make_target_image(&g.back_color, DkImageFormat_RGBA8_Unorm, color_flags, g.back_mem, 0,
+                      port_display_width, port_display_height);
+    make_target_image(&g.back_depth, DkImageFormat_Z24S8, depth_flags, g.back_mem, align_up(color_size, 0x10000),
+                      port_display_width, port_display_height);
     return g.swapchain ? 0 : -1;
 }
 
@@ -1066,7 +1070,7 @@ static int sampler_id(const struct gb_texture *t, int levels)
     if (levels > 1 && (min == 0x2701 || min == 0x2703) && !t->cube &&
         t->format >= GB_ETC1 && t->format <= GB_BC3) {
         min = 0x2703; // Trilinear filtering across mip levels.
-        if (aniso < 4) aniso = 4;
+        if (aniso < 16) aniso = 16;
     }
     if (levels <= 1 && min >= 0x2700)
         min = (min == 0x2700 || min == 0x2702) ? 0x2600 : 0x2601;
@@ -1763,8 +1767,8 @@ void gb_set_speed_bar(int visible, int level, int max)
 void gb_set_cursor(int visible, int x, int y)
 {
     g_cursor.visible = visible;
-    g_cursor.x = x * port_display_width / PORT_HANDHELD_WIDTH;
-    g_cursor.y = y * port_display_height / PORT_HANDHELD_HEIGHT;
+    g_cursor.x = x * port_output_width / PORT_HANDHELD_WIDTH;
+    g_cursor.y = y * port_output_height / PORT_HANDHELD_HEIGHT;
 }
 
 static void cursor_rect(DkCmdBuf cmd, int x, int y, int w, int h, float r, float gr, float b)
@@ -1777,10 +1781,10 @@ static void cursor_rect(DkCmdBuf cmd, int x, int y, int w, int h, float r, float
         h += y;
         y = 0;
     }
-    if (x + w > port_display_width)
-        w = port_display_width - x;
-    if (y + h > port_display_height)
-        h = port_display_height - y;
+    if (x + w > port_output_width)
+        w = port_output_width - x;
+    if (y + h > port_output_height)
+        h = port_output_height - y;
     if (w <= 0 || h <= 0)
         return;
     DkScissor sc = {(uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h};
@@ -1984,7 +1988,7 @@ static void draw_menu(DkCmdBuf cmd, const DkImageView *screen)
         memcpy(dkMemBlockGetCpuAddr(g_panel.mem[slot]), g_panel.pixels, (size_t)PANEL_W * g_panel.height * 4);
         g_panel.version[slot] = g_panel.drawn;
     }
-    int left = (port_display_width - PANEL_W) / 2, top = (port_display_height - g_panel.height) / 2;
+    int left = (port_output_width - PANEL_W) / 2, top = (port_output_height - g_panel.height) / 2;
     DkCopyBuf src = {dkMemBlockGetGpuAddr(g_panel.mem[slot]), 0, 0};
     DkImageRect rect = {(uint32_t)left, (uint32_t)top, 0, PANEL_W, (uint32_t)g_panel.height, 1};
     dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
@@ -2047,7 +2051,7 @@ static void draw_cursor(DkCmdBuf cmd, const DkImageView *screen)
     if (g_speed.visible && g_speed.max > 0) {
         // A dark panel with one segment per speed step, lit up to the current one.
         const int seg = 22, gap = 6, top = 24;
-        int width = g_speed.max * (seg + gap) - gap, left = (port_display_width - width) / 2;
+        int width = g_speed.max * (seg + gap) - gap, left = (port_output_width - width) / 2;
         cursor_rect(cmd, left - 10, top - 10, width + 20, 40, 0.05f, 0.05f, 0.08f);
         for (int i = 0; i < g_speed.max; i++) {
             int on = i < g_speed.level;
@@ -2120,14 +2124,14 @@ void gles_backend_present(void)
     dkImageViewDefaults(&src, &g.back_color);
     dkImageViewDefaults(&dst, &g.swap_images[slot]);
     DkImageRect from = {0, 0, 0, (uint32_t)g.screen_width, (uint32_t)g.screen_height, 1};
-    DkImageRect to = {0, 0, 0, port_display_width, port_display_height, 1};
+    DkImageRect to = {0, 0, 0, port_output_width, port_output_height, 1};
     dkCmdBufBarrier(f->cmd, DkBarrier_Fragments, 0);
     if (narrow_aspect) {
         const DkImageView *target = &dst;
-        unsigned margin = (port_display_width - port_display_height * 4 / 3) / 2;
+        unsigned margin = (port_output_width - port_output_height * 4 / 3) / 2;
         dkCmdBufBindRenderTargets(f->cmd, &target, 1, NULL);
-        cursor_rect(f->cmd, 0, 0, margin, port_display_height, 0, 0, 0);
-        cursor_rect(f->cmd, port_display_width - margin, 0, margin, port_display_height, 0, 0, 0);
+        cursor_rect(f->cmd, 0, 0, margin, port_output_height, 0, 0, 0);
+        cursor_rect(f->cmd, port_output_width - margin, 0, margin, port_output_height, 0, 0, 0);
         to.x = margin;
         to.width -= margin * 2;
     }

@@ -1,3 +1,10 @@
+# v0.2.0
+
+- Supersampled rendering: 2560×1440 docked and 1920×1080 handheld, filtered down to the output. An empty `native_resolution` file turns it off.
+- 16× anisotropic filtering on mipmapped textures.
+- Saves persist across restarts, so Resume continues the campaign instead of loading forever. Start a new campaign once after updating.
+- The pointer appears in the pause menu and the shop, and A clicks there.
+
 # v0.1.0
 
 Initial Samurai II Android NX release candidate for the supported ARMv7 Android 1.5.0 build.

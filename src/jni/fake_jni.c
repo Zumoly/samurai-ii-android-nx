@@ -471,6 +471,14 @@ static int answer_input(const struct jmethod *m, struct jobj *self, const uint64
         *out = ref(it);
         return 1;
     }
+    if (strcmp(n, "iterator") == 0 && strcmp(m->cls, "java/util/Set") == 0) {
+        // SharedPreferences.getAll().entrySet(): Unity looks for keys from an older
+        // PlayerPrefs layout.  There are none, so the walk ends at once.
+        struct jobj *it = shared_obj(OBJ_INSTANCE, "java/util/Iterator", 1, NULL);
+        it->length = PAD_AXIS_COUNT;
+        *out = ref(it);
+        return 1;
+    }
     if (strcmp(m->cls, "java/util/Iterator") == 0 && self) {
         if (strcmp(n, "hasNext") == 0) {
             *out = self->length < PAD_AXIS_COUNT;
@@ -484,15 +492,158 @@ static int answer_input(const struct jmethod *m, struct jobj *self, const uint64
     return 0;
 }
 
-// Unity uses SharedPreferences for startup settings and PlayerPrefs. Keep
-// writes visible during the same run, including the default first-run flags.
+// Unity uses SharedPreferences for startup settings and PlayerPrefs, and the game keeps its
+// campaign save (current level, karma, upgrades) in PlayerPrefs.  Writes are visible at once,
+// and apply/commit writes the whole table to the SD card so a save survives a relaunch.
+// Samurai II stores well over 256 keys (one set per game type), so the table grows on demand:
+// a capped table silently dropped the later writes, among them the level Resume loads.
+enum { PREF_INT = 'i', PREF_LONG = 'l', PREF_FLOAT = 'f', PREF_STRING = 's' };
 struct preference {
     const char *space;
     const char *key;
     uint64_t value;
+    int type;
 };
-static struct preference preferences[256];
-static unsigned preference_count;
+static struct preference *preferences;
+static unsigned preference_count, preference_capacity;
+static int preferences_loaded, preferences_dirty;
+
+static const char *preferences_path(void)
+{
+    static char path[VFS_PATH_MAX];
+    if (!path[0] && vfs_resolve(VFS_GUEST_DATA "/shared_prefs.txt", path, sizeof path, 0))
+        path[0] = 0;
+    return path;
+}
+
+static int preference_type(const char *put)
+{
+    if (!strcmp(put, "putString")) return PREF_STRING;
+    if (!strcmp(put, "putFloat")) return PREF_FLOAT;
+    if (!strcmp(put, "putLong")) return PREF_LONG;
+    return PREF_INT; // putInt, putBoolean
+}
+
+static struct preference *preference_slot(const char *space, const char *key, int create)
+{
+    for (unsigned i = 0; i < preference_count; ++i)
+        if (!strcmp(preferences[i].space, space) && !strcmp(preferences[i].key, key))
+            return &preferences[i];
+    if (!create) return NULL;
+    if (preference_count == preference_capacity) {
+        unsigned capacity = preference_capacity ? preference_capacity * 2 : 512;
+        struct preference *grown = realloc(preferences, capacity * sizeof *grown);
+        if (!grown) return NULL;
+        preferences = grown;
+        preference_capacity = capacity;
+    }
+    struct preference *p = &preferences[preference_count++];
+    p->space = shared_obj(OBJ_STRING, space, 0, NULL)->name;
+    p->key = shared_obj(OBJ_STRING, key, 0, NULL)->name;
+    p->value = 0;
+    p->type = PREF_INT;
+    return p;
+}
+
+// One line a value: type, space, key, value, tab separated; \\ \t \n are escaped.
+static void write_escaped(FILE *f, const char *text)
+{
+    for (; *text; ++text) {
+        if (*text == '\\') fputs("\\\\", f);
+        else if (*text == '\t') fputs("\\t", f);
+        else if (*text == '\n') fputs("\\n", f);
+        else if (*text == '\r') fputs("\\r", f);
+        else fputc(*text, f);
+    }
+}
+
+static void save_preferences(void)
+{
+    const char *path = preferences_path();
+    if (!preferences_dirty || !path[0]) return;
+    char temporary[VFS_PATH_MAX + 8];
+    snprintf(temporary, sizeof temporary, "%s.new", path);
+    FILE *f = fopen(temporary, "w");
+    if (!f) {
+        fprintf(stderr, "prefs: cannot write %s\n", temporary);
+        return;
+    }
+    for (unsigned i = 0; i < preference_count; ++i) {
+        const struct preference *p = &preferences[i];
+        fprintf(f, "%c\t", p->type);
+        write_escaped(f, p->space);
+        fputc('\t', f);
+        write_escaped(f, p->key);
+        fputc('\t', f);
+        if (p->type == PREF_STRING) {
+            const struct jobj *text = (const struct jobj *)(uintptr_t)(uint32_t)p->value;
+            if (text && text->kind == OBJ_STRING) write_escaped(f, text->name);
+            else fputs("\\0", f); // null string
+        } else {
+            fprintf(f, "%llu", (unsigned long long)p->value);
+        }
+        fputc('\n', f);
+    }
+    int failed = ferror(f);
+    if (fclose(f) || failed) {
+        remove(temporary);
+        return;
+    }
+    remove(path);
+    if (rename(temporary, path)) {
+        fprintf(stderr, "prefs: cannot replace %s\n", path);
+        return;
+    }
+    preferences_dirty = 0;
+    fprintf(stderr, "prefs: saved %u values\n", preference_count);
+}
+
+// Splits at the next tab or the end and unescapes in place.  Returns the field, or NULL
+// for a null string.
+static char *next_field(char **cursor)
+{
+    char *start = *cursor, *in = start, *out = start;
+    int null = 0;
+    while (*in && *in != '\t' && *in != '\n') {
+        if (*in == '\\' && in[1]) {
+            ++in;
+            *out++ = *in == 't' ? '\t' : *in == 'n' ? '\n' : *in == 'r' ? '\r' : *in;
+            if (*in == '0') null = 1;
+            ++in;
+        } else {
+            *out++ = *in++;
+        }
+    }
+    *cursor = *in == '\t' ? in + 1 : in;
+    *out = 0;
+    return null && out == start + 1 ? NULL : start;
+}
+
+static void load_preferences(void)
+{
+    if (preferences_loaded) return;
+    preferences_loaded = 1;
+    const char *path = preferences_path();
+    FILE *f = path[0] ? fopen(path, "r") : NULL;
+    if (!f) return;
+    static char line[16384];
+    unsigned loaded = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *cursor = line + 2;
+        int type = line[0];
+        if (line[1] != '\t') continue;
+        char *space = next_field(&cursor), *key = next_field(&cursor), *value = next_field(&cursor);
+        if (!space || !key) continue;
+        struct preference *p = preference_slot(space, key, 1);
+        if (!p) break;
+        p->type = type;
+        if (type == PREF_STRING) p->value = value ? ref(shared_obj(OBJ_STRING, value, 0, NULL)) : 0;
+        else p->value = value ? strtoull(value, NULL, 10) : 0;
+        ++loaded;
+    }
+    fclose(f);
+    fprintf(stderr, "prefs: loaded %u values from %s\n", loaded, path);
+}
 
 static int answer_preferences(const struct jmethod *m, struct jobj *self,
                               const uint64_t *args, uint64_t *out)
@@ -503,51 +654,111 @@ static int answer_preferences(const struct jmethod *m, struct jobj *self,
         const struct jobj *space = (const struct jobj *)(uintptr_t)args[0];
         const struct jobj *label = shared_obj(OBJ_STRING,
             space && space->kind == OBJ_STRING ? space->name : "", 0, NULL);
+        load_preferences();
         *out = ref(shared_obj(OBJ_INSTANCE, "android/content/SharedPreferences", 0, label->name));
         return 1;
     }
     if (!self || !self->data || strncmp(cls, "android/content/SharedPreferences", 33))
         return 0;
     const char *space = self->data;
+    load_preferences();
     if (!strcmp(name, "edit")) {
         *out = ref(shared_obj(OBJ_INSTANCE, "android/content/SharedPreferences$Editor", 0, space));
         return 1;
     }
     if (!strcmp(name, "apply") || !strcmp(name, "commit")) {
+        save_preferences();
         *out = 1;
+        return 1;
+    }
+    if (!strcmp(name, "clear")) {
+        unsigned kept = 0;
+        for (unsigned i = 0; i < preference_count; ++i)
+            if (strcmp(preferences[i].space, space)) preferences[kept++] = preferences[i];
+        preferences_dirty |= kept != preference_count;
+        preference_count = kept;
+        *out = ref(self);
         return 1;
     }
     if (!args) return 0;
     const struct jobj *key = (const struct jobj *)(uintptr_t)args[0];
     if (!key || key->kind != OBJ_STRING) return 0;
-    unsigned index = 0;
-    for (; index < preference_count; ++index)
-        if (!strcmp(preferences[index].space, space) && !strcmp(preferences[index].key, key->name))
-            break;
     if (!strncmp(name, "put", 3)) {
-        if (index < preference_count) {
-            preferences[index].value = args[1];
-        } else if (index < sizeof preferences / sizeof preferences[0]) {
-            const struct jobj *label = shared_obj(OBJ_STRING, key->name, 0, NULL);
-            preferences[preference_count++] = (struct preference){space, label->name, args[1]};
+        struct preference *p = preference_slot(space, key->name, 1);
+        if (p) {
+            int type = preference_type(name);
+            uint64_t value = type == PREF_LONG ? args[1] : (uint32_t)args[1];
+            preferences_dirty |= p->type != type || p->value != value;
+            p->type = type;
+            p->value = value;
+        } else {
+            fprintf(stderr, "prefs: no room for %s\n", key->name);
         }
         *out = ref(self);
         return 1;
     }
+    struct preference *p = preference_slot(space, key->name, 0);
     if (!strcmp(name, "contains")) {
-        *out = index < preference_count;
+        *out = p != NULL;
         return 1;
     }
     if (!strcmp(name, "remove")) {
-        if (index < preference_count) preferences[index] = preferences[--preference_count];
+        if (p) {
+            *p = preferences[--preference_count];
+            preferences_dirty = 1;
+        }
         *out = ref(self);
         return 1;
     }
     if (!strncmp(name, "get", 3) && strcmp(name, "getAll")) {
-        *out = index < preference_count ? preferences[index].value : args[1];
+        *out = p ? p->value : args[1];
         return 1;
     }
     return 0;
+}
+
+// android.net.Uri.encode: UTF-8 bytes, letters, digits and _-!.~'()* kept, the rest %XX.
+static char *uri_encode(const char *text)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char *out = malloc(strlen(text) * 3 + 1), *o = out;
+    if (!out) return NULL;
+    for (const unsigned char *c = (const unsigned char *)text; *c; ++c) {
+        if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+            strchr("_-!.~'()*", *c)) {
+            *o++ = (char)*c;
+        } else {
+            *o++ = '%';
+            *o++ = hex[*c >> 4];
+            *o++ = hex[*c & 15];
+        }
+    }
+    *o = 0;
+    return out;
+}
+
+static int hex_digit(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+           c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+// android.net.Uri.decode: %XX sequences become bytes; '+' stays as it is.
+static char *uri_decode(const char *text)
+{
+    char *out = malloc(strlen(text) + 1), *o = out;
+    if (!out) return NULL;
+    for (const char *c = text; *c; ++c) {
+        int high, low;
+        if (*c == '%' && (high = hex_digit(c[1])) >= 0 && (low = hex_digit(c[2])) >= 0) {
+            *o++ = (char)(high * 16 + low);
+            c += 2;
+        } else {
+            *o++ = *c;
+        }
+    }
+    *o = 0;
+    return out;
 }
 
 // Every Java call and field read passes through here, so the log lists what Unity needs.
@@ -727,7 +938,7 @@ static uint64_t answer(const char *kind, const struct jmethod *m, struct jobj *s
         return 0;
     }
 
-    // Nothing is persisted through SharedPreferences, so each lookup finds its default.
+    // Other getters (Bundle and Intent extras) find their default.
     if (args && (strcmp(m->name, "getString") == 0 || strcmp(m->name, "getInt") == 0 ||
                  strcmp(m->name, "getBoolean") == 0 || strcmp(m->name, "getLong") == 0))
         return args[1];
@@ -769,6 +980,19 @@ static uint64_t answer(const char *kind, const struct jmethod *m, struct jobj *s
         memcpy(parent, path, length);
         parent[length] = 0;
         return ref(shared_obj(OBJ_STRING, parent, 0, NULL));
+    }
+    // Unity encodes each PlayerPrefs key (and string value) with Uri.encode.  The generic
+    // String answer below made every key the same word, so all of the game's save collapsed
+    // into one entry and Resume asked for a scene with that name.
+    if (args && !strcmp(m->cls, "android/net/Uri") &&
+        (!strcmp(m->name, "encode") || !strcmp(m->name, "decode"))) {
+        const struct jobj *text = (const struct jobj *)(uintptr_t)(uint32_t)args[0];
+        if (!text || text->kind != OBJ_STRING) return 0;
+        char *converted = m->name[0] == 'e' ? uri_encode(text->name) : uri_decode(text->name);
+        if (!converted) return ref((void *)text);
+        uint64_t result = ref(shared_obj(OBJ_STRING, converted, 0, NULL));
+        free(converted);
+        return result;
     }
     for (size_t i = 0; i < sizeof g_returns / sizeof *g_returns; i++)
         if (strcmp(m->name, g_returns[i].member) == 0)

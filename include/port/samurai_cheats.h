@@ -11,6 +11,8 @@ enum samurai_cheat_action {
 };
 int samurai_cheat(enum samurai_cheat_action action);
 int samurai_infinite_hp(void);
+// Nonzero while the in-game pause menu or the shop is open.
+int samurai_menu_open(void);
 void samurai_cheat_tick(void);
 void *samurai_register_icall(const char *name, const void *implementation);
 

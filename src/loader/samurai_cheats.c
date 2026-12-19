@@ -26,8 +26,8 @@ static struct {
     void *(*resolve)(const char *);
     void *player, *mission, *game, *owner, *board, *invulnerable, *combo_levels;
     void *heal, *get_money, *set_money, *unlock, *get_combo, *transform;
-    void *is_alive, *is_player, *position, *critical, *current_zone, *enemies;
-    int horizontal, beheaded, half, combo_max;
+    void *is_alive, *is_player, *position, *critical, *current_zone, *enemies, *game_state;
+    int horizontal, beheaded, half, combo_max, state_menu, state_shop;
     int ready;
 } api;
 
@@ -112,8 +112,9 @@ static int bind(void)
     void *critical_type = klass(image, "E_CriticalHitType");
     void *body_type = klass(image, "E_DeadBodyType");
     void *combo_type = klass(image, "E_ComboLevel");
+    void *state_type = klass(image, "E_GameState");
     if (!player || !component || !mission || !game || !board || !agent ||
-        !critical_type || !body_type || !combo_type || !transform) {
+        !critical_type || !body_type || !combo_type || !state_type || !transform) {
         fprintf(stderr, "Cheat classes %d%d%d%d%d%d%d%d%d%d\n", !!player, !!component, !!mission, !!game,
                 !!board, !!agent, !!critical_type, !!body_type, !!combo_type, !!transform);
         return 0;
@@ -128,6 +129,7 @@ static int bind(void)
     FIELD(transform, agent, "Transform");
     FIELD(invulnerable, board, "Invulnerable");
     FIELD(combo_levels, game, "ComboLevel");
+    FIELD(game_state, game, "_GameState");
     METHOD(heal, component, "HealToFullHealth", 0);
     METHOD(get_money, game, "get_Money", 0);
     METHOD(set_money, game, "set_Money", 1);
@@ -143,7 +145,8 @@ static int bind(void)
 #undef FIELD
     if (!enum_value(critical_type, "Horizontal", &api.horizontal) ||
         !enum_value(body_type, "Beheaded", &api.beheaded) || !enum_value(body_type, "HalfBody", &api.half) ||
-        !enum_value(combo_type, "Three", &api.combo_max)) return 0;
+        !enum_value(combo_type, "Three", &api.combo_max) ||
+        !enum_value(state_type, "IngameMenu", &api.state_menu) || !enum_value(state_type, "Shop", &api.state_shop)) return 0;
     // Android v1.5.0's horizontal critical-hit branch selects a body prefab
     // with Random.Range(0, 100). Only override the roll from that call site.
     critical_random_return = module->base + 0x3ff8d4;
@@ -191,6 +194,17 @@ static void apply_infinite_hp(void *board)
 }
 
 int samurai_infinite_hp(void) { return infinite_hp; }
+
+int samurai_menu_open(void)
+{
+    // Binding needs Assembly-CSharp loaded: retry about once a second until it is.
+    static unsigned attempts;
+    if (!api.ready && (attempts++ % 60 || !bind())) return 0;
+    void *game = singleton(api.game);
+    int state = -1;
+    if (game) api.get_field(game, api.game_state, &state);
+    return state == api.state_menu || state == api.state_shop;
+}
 
 void samurai_cheat_tick(void)
 {
